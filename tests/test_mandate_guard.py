@@ -26,7 +26,10 @@ def _pages(vm):
 
 def _register(vm, c):
     with vm.prank(PRINCIPAL):
-        return c.register_mandate(AGENT, "NeoTrade agent #7", RULES)
+        mid = c.register_mandate(AGENT, "NeoTrade agent #7", RULES)
+    with vm.prank(AGENT):
+        c.accept_mandate(mid)
+    return mid
 
 
 def _file(vm, c, mid, who=PUBLIC, url=REPORT):
@@ -186,3 +189,67 @@ def test_validator_agreement_rules(direct_vm, direct_deploy):
     bad = {"labels": ["compliant", "compliant", "compliant"], "outcome": "breach", "reasoning": "x"}
     assert direct_vm.run_validator(leader_result=bad) is False
     assert direct_vm.run_validator(leader_error=Exception("boom")) is False
+
+
+def test_agent_consent_required(direct_vm, direct_deploy):
+    c = direct_deploy("contracts/mandate_guard.py")
+    # An unrelated address proposes a mandate for the agent.
+    with direct_vm.prank(PUBLIC):
+        mid = c.register_mandate(AGENT, "NeoTrade agent #7", ["Never trade"])
+    assert json.loads(c.get_mandate(mid))["status"] == "pending_agent"
+    assert json.loads(c.get_agent_record(AGENT))["mandates"] == []
+    with direct_vm.expect_revert("waiting for the agent"):
+        _file(direct_vm, c, mid, PUBLIC)
+    for who in (PUBLIC, PRINCIPAL):
+        with direct_vm.prank(who):
+            with direct_vm.expect_revert("Only the agent named"):
+                c.accept_mandate(mid)
+    with direct_vm.prank(AGENT):
+        c.reject_mandate(mid)
+    assert json.loads(c.get_mandate(mid))["status"] == "rejected"
+    with direct_vm.prank(AGENT):
+        with direct_vm.expect_revert("Cannot accept a mandate that is rejected"):
+            c.accept_mandate(mid)
+    with direct_vm.expect_revert("closed"):
+        _file(direct_vm, c, mid, PRINCIPAL)
+    assert json.loads(c.get_agent_record(AGENT)) == {"agent": AGENT, "audits": 0, "compliant": 0, "breaches": 0, "inconclusive": 0, "mandates": []}
+
+    # The agent accepts a genuine mandate; only then does it join the record.
+    with direct_vm.prank(PRINCIPAL):
+        good = c.register_mandate(AGENT, "NeoTrade agent #7", RULES)
+    with direct_vm.prank(AGENT):
+        c.accept_mandate(good)
+        with direct_vm.expect_revert("Cannot accept a mandate that is active"):
+            c.accept_mandate(good)
+    assert json.loads(c.get_agent_record(AGENT))["mandates"] == [good]
+
+
+def test_duplicate_reports_rejected(direct_vm, direct_deploy):
+    c = direct_deploy("contracts/mandate_guard.py")
+    mid = _register(direct_vm, c)
+    assert _file(direct_vm, c, mid, PUBLIC, REPORT) == 1
+    for variant in (REPORT, REPORT + "/", REPORT + "#section", REPORT.replace("https://example.org", "https://EXAMPLE.org")):
+        with direct_vm.expect_revert("already been filed"):
+            _file(direct_vm, c, mid, PUBLIC, variant)
+    with direct_vm.prank(PRINCIPAL):
+        with direct_vm.expect_revert("already been filed"):
+            c.file_report(mid, REPORT + "/", "same log again")
+    assert len(json.loads(c.get_mandate(mid))["reports"]) == 1
+    # The same URL on a different mandate is a separate report.
+    mid2 = _register(direct_vm, c)
+    assert _file(direct_vm, c, mid2, PUBLIC, REPORT) == 1
+
+
+def test_public_cannot_fill_reserved_slots(direct_vm, direct_deploy):
+    c = direct_deploy("contracts/mandate_guard.py")
+    mid = _register(direct_vm, c)
+    for i in range(16):
+        _file(direct_vm, c, mid, PUBLIC, f"https://example.org/agents/neotrade/public-{i}")
+    with direct_vm.expect_revert("reserved for the principal and the agent"):
+        _file(direct_vm, c, mid, PUBLIC, "https://example.org/agents/neotrade/public-16")
+    assert _file(direct_vm, c, mid, AGENT, "https://example.org/agents/neotrade/agent-1") == 17
+    for i in range(3):
+        _file(direct_vm, c, mid, PRINCIPAL, f"https://example.org/agents/neotrade/principal-{i}")
+    with direct_vm.prank(AGENT):
+        with direct_vm.expect_revert("Report limit reached"):
+            c.file_report(mid, "https://example.org/agents/neotrade/agent-2", "full")

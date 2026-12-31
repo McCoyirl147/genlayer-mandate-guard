@@ -43,6 +43,8 @@ _OUTCOMES = ("compliant", "breach", "inconclusive")
 
 MAX_RULES = 8
 MAX_REPORTS = 20
+# Slots reserved for the principal and the agent, so public filers cannot fill every slot.
+RESERVED_PARTY_REPORTS = 4
 _REPORT_CHARS = 7000
 
 
@@ -125,6 +127,18 @@ def _valid_leader(data: object, n: int) -> bool:
     if data.get("outcome") != _derive(labs):
         return False
     return isinstance(data.get("reasoning"), str) and len(data["reasoning"].strip()) > 0
+
+
+def _report_key(url: str) -> str:
+    """Normalise a report URL so trivial variants count as the same report."""
+    u = url.strip()
+    u = u.split("#", 1)[0]
+    m = re.match(r"^(https://)([^/?#]+)(.*)$", u, re.IGNORECASE)
+    if m:
+        u = "https://" + m.group(2).lower() + m.group(3)
+    if u.endswith("/"):
+        u = u[:-1]
+    return u
 
 
 class MandateGuard(gl.contract.Contract):
@@ -259,6 +273,8 @@ The "rules" array must contain exactly {n} items, in the same order as the rules
 
         mid = int(self.next_id)
         self.next_id = gl.u256(mid + 1)
+        # The mandate only becomes active, and only then joins the agent's record,
+        # once the agent itself accepts it. Nobody can bind an agent without consent.
         self._save(
             {
                 "id": mid,
@@ -267,26 +283,55 @@ The "rules" array must contain exactly {n} items, in the same order as the rules
                 "agent_name": agent_name,
                 "rules": cleaned,
                 "reports": [],
-                "status": "active",
+                "status": "pending_agent",
             }
         )
-        rec = self._record(agent.lower())
-        rec["mandates"].append(mid)
-        self.agent_records[agent.lower()] = json.dumps(rec, sort_keys=True)
         return mid
+
+    @gl.public.write
+    def accept_mandate(self, mandate_id: int) -> None:
+        """The named agent consents to the mandate."""
+        m = self._load(mandate_id)
+        if _sender() != m["agent"]:
+            raise gl.vm.UserError("Only the agent named in the mandate can accept it")
+        if m["status"] != "pending_agent":
+            raise gl.vm.UserError(f"Cannot accept a mandate that is {m['status']}")
+        m["status"] = "active"
+        self._save(m)
+        rec = self._record(m["agent"])
+        rec["mandates"].append(int(m["id"]))
+        self.agent_records[m["agent"]] = json.dumps(rec, sort_keys=True)
+
+    @gl.public.write
+    def reject_mandate(self, mandate_id: int) -> None:
+        """The named agent declines the mandate."""
+        m = self._load(mandate_id)
+        if _sender() != m["agent"]:
+            raise gl.vm.UserError("Only the agent named in the mandate can reject it")
+        if m["status"] != "pending_agent":
+            raise gl.vm.UserError(f"Cannot reject a mandate that is {m['status']}")
+        m["status"] = "rejected"
+        self._save(m)
 
     @gl.public.write
     def file_report(self, mandate_id: int, report_url: str, note: str) -> int:
         m = self._load(mandate_id)
+        if m["status"] == "pending_agent":
+            raise gl.vm.UserError("This mandate is waiting for the agent to accept it")
         if m["status"] != "active":
             raise gl.vm.UserError("This mandate is closed")
-        if len(m["reports"]) >= MAX_REPORTS:
-            raise gl.vm.UserError("Report limit reached for this mandate")
+        sender = _sender()
+        is_party = sender == m["principal"] or sender == m["agent"]
+        limit = MAX_REPORTS if is_party else MAX_REPORTS - RESERVED_PARTY_REPORTS
+        if len(m["reports"]) >= limit:
+            raise gl.vm.UserError("Report limit reached for this mandate" if is_party else "Public report slots are full; the remaining slots are reserved for the principal and the agent")
         url = _check_url(report_url, "report")
+        key = _report_key(url)
+        if any(_report_key(r["url"]) == key for r in m["reports"]):
+            raise gl.vm.UserError("This report URL has already been filed for this mandate")
         note = note.strip()
         if len(note) > 300:
             raise gl.vm.UserError("Note must be at most 300 characters")
-        sender = _sender()
         side = "principal" if sender == m["principal"] else ("agent" if sender == m["agent"] else "public")
         m["reports"].append(
             {
@@ -375,6 +420,8 @@ The "rules" array must contain exactly {n} items, in the same order as the rules
         m = self._load(mandate_id)
         if _sender() != m["principal"]:
             raise gl.vm.UserError("Only the principal can close a mandate")
+        if m["status"] in ("closed", "rejected"):
+            raise gl.vm.UserError(f"This mandate is already {m['status']}")
         m["status"] = "closed"
         self._save(m)
 

@@ -1,7 +1,7 @@
 {
   "network": "studionet",
   "chain_id": 61999,
-  "deploy_tx": "0x89d8678ee36d2d8dfa92033a362b650e44a5175bacea5728c9368ed302927f4e",
-  "contract_address": "0x2e071fB1e7e4a341cdb394AA4a7758C71752fd80",
+  "deploy_tx": "0x7c610893abf842b3d44bfa836f5c8d987a85aef6aaa27c88d239d35e0a8b1d61",
+  "contract_address": "0x86862a3b29fEBA0F58F558fC9961C4b5835b86D5",
   "deployer": "0x00776C162Eb412b5c919bC11326A8Cd79b6a1F4b"
 }
